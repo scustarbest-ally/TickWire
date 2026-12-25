@@ -1,0 +1,18 @@
+# Build outputs & Gradle cache
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+
+# Local IDE & SDK config
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Signing keys & secrets (NEVER commit!)
+*.jks
+*.keystore
+*.p12
+app/tickwire-release.jks
