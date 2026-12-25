@@ -1,9 +1,13 @@
 package com.jin10telegraph.data
 
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -11,11 +15,33 @@ import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+
+enum class SourceHealthStatus {
+    OK,
+    SLOW,
+    TIMEOUT,
+    FAILED
+}
+
+data class SourceHealthResult(
+    val id: String,
+    val name: String,
+    val region: String,
+    val enabled: Boolean,
+    val status: SourceHealthStatus,
+    val latencyMs: Long,
+    val itemCount: Int,
+    val detail: String,
+    val checkedAt: String
+)
 
 object MultiSourceAggregator {
     private val client = OkHttpClient.Builder()
@@ -28,6 +54,9 @@ object MultiSourceAggregator {
     private val htmlRegex = Regex("<[^>]+>")
     private val localDateTimeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
+    private val _healthResults = MutableStateFlow<List<SourceHealthResult>>(emptyList())
+    val healthResults: StateFlow<List<SourceHealthResult>> = _healthResults.asStateFlow()
+
     private val rssDatePatterns = listOf(
         "EEE, dd MMM yyyy HH:mm:ss Z",
         "EEE, dd MMM yyyy HH:mm:ss zzz",
@@ -36,17 +65,177 @@ object MultiSourceAggregator {
         "yyyy-MM-dd HH:mm:ss"
     )
 
+    private data class SourceProbeSpec(
+        val id: String,
+        val name: String,
+        val region: String,
+        val enabled: Boolean,
+        val timeoutMs: Long,
+        val fetch: suspend () -> Result<List<FlashItem>>
+    )
+
+    private fun buildSourceSpecs(settings: AppSettings): List<SourceProbeSpec> {
+        val list = mutableListOf(
+            SourceProbeSpec("jin10", "金十数据", "国内", settings.srcJin10, 6_000L) {
+                Jin10Repository.fetchFlashList(settings.apiUrl, settings.appIdHeader)
+            },
+            SourceProbeSpec("wscn", "华尔街见闻", "国内", settings.srcWallstreetCn, 6_000L) {
+                fetchWallstreetCnResult()
+            },
+            SourceProbeSpec("cls", "财联社", "国内", settings.srcCls, 6_000L) {
+                fetchClsResult()
+            },
+            SourceProbeSpec("bloomberg", "Bloomberg", "海外", settings.srcBloomberg, 5_000L) {
+                fetchRssResult("https://feeds.bloomberg.com/markets/news.rss", "Bloomberg", forceImportant = false, maxItems = 12)
+            },
+            SourceProbeSpec("wsj", "WSJ 华尔街日报", "海外", settings.srcWsj, 5_000L) {
+                fetchRssResult("https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", "WSJ", forceImportant = false, maxItems = 12)
+            },
+            SourceProbeSpec("ft", "FT 金融时报", "海外", settings.srcFt, 5_000L) {
+                fetchRssResult("https://www.ft.com/markets?format=rss", "FT", forceImportant = false, maxItems = 10)
+            },
+            SourceProbeSpec("fed", "美联储 Fed", "海外", settings.srcFed, 5_000L) {
+                fetchRssResult("https://www.federalreserve.gov/feeds/press_all.xml", "美联储", forceImportant = true, maxItems = 8)
+            },
+            SourceProbeSpec("ecb", "欧央行 ECB", "海外", settings.srcEcb, 5_000L) {
+                fetchRssResult("https://www.ecb.europa.eu/rss/press.html", "欧央行", forceImportant = true, maxItems = 8)
+            },
+            SourceProbeSpec("hkma", "香港金管局", "海外", settings.srcHkma, 5_000L) {
+                fetchRssResult("https://www.hkma.gov.hk/eng/other-information/rss/rss_press-release.xml", "HKMA", forceImportant = false, maxItems = 8)
+            }
+        )
+        if (settings.customRssUrl.startsWith("http", ignoreCase = true)) {
+            val customName = settings.customRssName.ifBlank { "自定义RSS" }
+            list.add(
+                SourceProbeSpec("custom_rss", customName, "自定义", true, 6_000L) {
+                    fetchRssResult(settings.customRssUrl, customName, forceImportant = false, maxItems = 15)
+                }
+            )
+        }
+        return list
+    }
+
+    suspend fun checkSourcesHealth(
+        settings: AppSettings,
+        includeDisabled: Boolean = false
+    ): List<SourceHealthResult> = coroutineScope {
+        val specs = buildSourceSpecs(settings).filter { includeDisabled || it.enabled }
+        val checkedAt = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val results = specs.map { spec ->
+            async(Dispatchers.IO) {
+                val startMs = SystemClock.elapsedRealtime()
+                val probeOutcome = withTimeoutOrNull(spec.timeoutMs) {
+                    try {
+                        spec.fetch()
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+                val elapsed = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                when {
+                    probeOutcome == null -> SourceHealthResult(
+                        id = spec.id,
+                        name = spec.name,
+                        region = spec.region,
+                        enabled = spec.enabled,
+                        status = SourceHealthStatus.TIMEOUT,
+                        latencyMs = elapsed,
+                        itemCount = 0,
+                        detail = "超时 (${spec.timeoutMs / 1000}s)",
+                        checkedAt = checkedAt
+                    )
+                    probeOutcome.isFailure -> {
+                        val err = probeOutcome.exceptionOrNull()
+                        val isTimeout = err is SocketTimeoutException
+                        SourceHealthResult(
+                            id = spec.id,
+                            name = spec.name,
+                            region = spec.region,
+                            enabled = spec.enabled,
+                            status = if (isTimeout) SourceHealthStatus.TIMEOUT else SourceHealthStatus.FAILED,
+                            latencyMs = elapsed,
+                            itemCount = 0,
+                            detail = formatProbeError(err),
+                            checkedAt = checkedAt
+                        )
+                    }
+                    else -> {
+                        val items = probeOutcome.getOrDefault(emptyList())
+                        when {
+                            items.isEmpty() -> SourceHealthResult(
+                                id = spec.id,
+                                name = spec.name,
+                                region = spec.region,
+                                enabled = spec.enabled,
+                                status = SourceHealthStatus.FAILED,
+                                latencyMs = elapsed,
+                                itemCount = 0,
+                                detail = "返回为空",
+                                checkedAt = checkedAt
+                            )
+                            elapsed >= 2_500L -> SourceHealthResult(
+                                id = spec.id,
+                                name = spec.name,
+                                region = spec.region,
+                                enabled = spec.enabled,
+                                status = SourceHealthStatus.SLOW,
+                                latencyMs = elapsed,
+                                itemCount = items.size,
+                                detail = "偏慢 · ${items.size}条",
+                                checkedAt = checkedAt
+                            )
+                            else -> SourceHealthResult(
+                                id = spec.id,
+                                name = spec.name,
+                                region = spec.region,
+                                enabled = spec.enabled,
+                                status = SourceHealthStatus.OK,
+                                latencyMs = elapsed,
+                                itemCount = items.size,
+                                detail = "正常 · ${items.size}条",
+                                checkedAt = checkedAt
+                            )
+                        }
+                    }
+                }
+            }
+        }.awaitAll()
+        _healthResults.value = results
+        results
+    }
+
+    private fun formatProbeError(err: Throwable?): String {
+        return when (err) {
+            is SocketTimeoutException -> "连接超时"
+            is UnknownHostException -> "域名无法解析"
+            is SSLException -> "TLS/证书异常"
+            else -> {
+                val msg = err?.message.orEmpty()
+                when {
+                    msg.startsWith("HTTP ") -> msg
+                    msg.contains("timeout", ignoreCase = true) -> "请求超时"
+                    msg.contains("refused", ignoreCase = true) -> "连接被拒"
+                    msg.isNotBlank() -> msg.take(18)
+                    else -> "拉取失败"
+                }
+            }
+        }
+    }
+
     suspend fun fetchAllEnabled(
         settings: AppSettings,
         onBatchReady: ((List<FlashItem>) -> Unit)? = null
     ): Result<List<FlashItem>> = coroutineScope {
-        val tasks = mutableListOf<kotlinx.coroutines.Deferred<List<FlashItem>>>()
+        val specs = buildSourceSpecs(settings).filter { it.enabled }
+        if (specs.isEmpty()) {
+            return@coroutineScope Result.success(emptyList())
+        }
 
-        fun addSourceTask(timeoutMs: Long = 6_000L, block: suspend () -> List<FlashItem>) {
-            tasks.add(async(Dispatchers.IO) {
-                val items = withTimeoutOrNull(timeoutMs) {
+        val tasks = specs.map { spec ->
+            async(Dispatchers.IO) {
+                val items = withTimeoutOrNull(spec.timeoutMs) {
                     try {
-                        block()
+                        spec.fetch().getOrDefault(emptyList())
                     } catch (_: Exception) {
                         emptyList()
                     }
@@ -55,58 +244,7 @@ object MultiSourceAggregator {
                     onBatchReady?.invoke(items)
                 }
                 items
-            })
-        }
-
-        if (settings.srcJin10) {
-            addSourceTask(6_000L) {
-                Jin10Repository.fetchFlashList(settings.apiUrl, settings.appIdHeader).getOrDefault(emptyList())
             }
-        }
-        if (settings.srcWallstreetCn) {
-            addSourceTask(6_000L) { fetchWallstreetCn() }
-        }
-        if (settings.srcCls) {
-            addSourceTask(6_000L) { fetchClsFromPublicRss() }
-        }
-        if (settings.srcBloomberg) {
-            addSourceTask(5_000L) {
-                fetchRss("https://feeds.bloomberg.com/markets/news.rss", "Bloomberg", forceImportant = false, maxItems = 12)
-            }
-        }
-        if (settings.srcWsj) {
-            addSourceTask(5_000L) {
-                fetchRss("https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", "WSJ", forceImportant = false, maxItems = 12)
-            }
-        }
-        if (settings.srcFt) {
-            addSourceTask(5_000L) {
-                fetchRss("https://www.ft.com/markets?format=rss", "FT", forceImportant = false, maxItems = 10)
-            }
-        }
-        if (settings.srcFed) {
-            addSourceTask(5_000L) {
-                fetchRss("https://www.federalreserve.gov/feeds/press_all.xml", "美联储", forceImportant = true, maxItems = 8)
-            }
-        }
-        if (settings.srcEcb) {
-            addSourceTask(5_000L) {
-                fetchRss("https://www.ecb.europa.eu/rss/press.html", "欧央行", forceImportant = true, maxItems = 8)
-            }
-        }
-        if (settings.srcHkma) {
-            addSourceTask(5_000L) {
-                fetchRss("https://www.hkma.gov.hk/eng/other-information/rss/rss_press-release.xml", "HKMA", forceImportant = false, maxItems = 8)
-            }
-        }
-        if (settings.customRssUrl.startsWith("http", ignoreCase = true)) {
-            addSourceTask(6_000L) {
-                fetchRss(settings.customRssUrl, settings.customRssName.ifBlank { "RSS" }, forceImportant = false, maxItems = 15)
-            }
-        }
-
-        if (tasks.isEmpty()) {
-            return@coroutineScope Result.success(emptyList())
         }
 
         val combined = tasks.awaitAll().flatten()
@@ -118,10 +256,9 @@ object MultiSourceAggregator {
         Result.success(deduplicated)
     }
 
-
     private val sentimentPrefixRegex = Regex("""^\[(利多|利空|中性)\]\s*(·\s*)?""")
 
-    private fun fetchClsFromPublicRss(): List<FlashItem> {
+    private fun fetchClsResult(): Result<List<FlashItem>> {
         return try {
             val req = Request.Builder()
                 .url("https://speedup.cv/feed.xml")
@@ -130,12 +267,12 @@ object MultiSourceAggregator {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
+                if (!resp.isSuccessful) return Result.failure(RuntimeException("HTTP ${resp.code}"))
                 val xml = resp.body?.string().orEmpty()
-                parseClsFromFeedXml(xml)
+                Result.success(parseClsFromFeedXml(xml))
             }
-        } catch (_: Exception) {
-            emptyList()
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -226,7 +363,7 @@ object MultiSourceAggregator {
         return out
     }
 
-    private fun fetchWallstreetCn(): List<FlashItem> {
+    private fun fetchWallstreetCnResult(): Result<List<FlashItem>> {
         return try {
             val req = Request.Builder()
                 .url("https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&client=pc&limit=25")
@@ -235,9 +372,10 @@ object MultiSourceAggregator {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
+                if (!resp.isSuccessful) return Result.failure(RuntimeException("HTTP ${resp.code}"))
                 val body = resp.body?.string().orEmpty()
-                val arr = JSONObject(body).optJSONObject("data")?.optJSONArray("items") ?: return emptyList()
+                val arr = JSONObject(body).optJSONObject("data")?.optJSONArray("items")
+                    ?: return Result.success(emptyList())
 
                 val out = ArrayList<FlashItem>(arr.length())
                 for (i in 0 until arr.length()) {
@@ -268,19 +406,19 @@ object MultiSourceAggregator {
                         )
                     )
                 }
-                out
+                Result.success(out)
             }
-        } catch (_: Exception) {
-            emptyList()
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
-    private fun fetchRss(
+    private fun fetchRssResult(
         url: String,
         sourceName: String,
         forceImportant: Boolean,
         maxItems: Int
-    ): List<FlashItem> {
+    ): Result<List<FlashItem>> {
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -289,12 +427,12 @@ object MultiSourceAggregator {
                 .build()
 
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
+                if (!resp.isSuccessful) return Result.failure(RuntimeException("HTTP ${resp.code}"))
                 val xml = resp.body?.string().orEmpty()
-                parseRssXml(xml, sourceName, forceImportant, maxItems)
+                Result.success(parseRssXml(xml, sourceName, forceImportant, maxItems))
             }
-        } catch (_: Exception) {
-            emptyList()
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

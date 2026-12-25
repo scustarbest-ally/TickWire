@@ -8,7 +8,9 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -50,6 +53,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -59,9 +64,12 @@ import androidx.compose.ui.unit.sp
 import com.jin10telegraph.data.AiProviderPreset
 import com.jin10telegraph.data.AppSettings
 import com.jin10telegraph.data.AppUpdater
-import com.jin10telegraph.data.UpdateCheckResult
+import com.jin10telegraph.data.MultiSourceAggregator
 import com.jin10telegraph.data.NewsBus
 import com.jin10telegraph.data.SettingsStore
+import com.jin10telegraph.data.SourceHealthResult
+import com.jin10telegraph.data.SourceHealthStatus
+import com.jin10telegraph.data.UpdateCheckResult
 import com.jin10telegraph.notify.NotificationHelper
 import com.jin10telegraph.service.NewsMonitorService
 import kotlinx.coroutines.launch
@@ -97,6 +105,8 @@ fun SettingsSheet(
     var aiModel by remember(settings.aiModel) { mutableStateOf(settings.aiModel) }
     var aiApiKey by remember(settings.aiApiKey) { mutableStateOf(settings.aiApiKey) }
     var showLogs by remember { mutableStateOf(false) }
+    val healthResults by MultiSourceAggregator.healthResults.collectAsState()
+    var checkingHealth by remember { mutableStateOf(false) }
     val currentVersion = remember { AppUpdater.getCurrentVersionName(context) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
@@ -258,6 +268,62 @@ fun SettingsSheet(
                         onClick = { scope.launch { store.update { it.copy(srcHkma = !it.srcHkma) } } },
                         label = { Text("香港金管局") }
                     )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch {
+                                checkingHealth = true
+                                val currentSettings = settings.copy(
+                                    apiUrl = apiUrl,
+                                    appIdHeader = appId,
+                                    customRssName = customRssName,
+                                    customRssUrl = customRssUrl
+                                )
+                                MultiSourceAggregator.checkSourcesHealth(currentSettings, includeDisabled = false)
+                                checkingHealth = false
+                            }
+                        },
+                        enabled = !checkingHealth,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (checkingHealth) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("体检中…", fontSize = 12.5.sp)
+                        } else {
+                            Text("信源健康体检", fontSize = 12.5.sp)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                checkingHealth = true
+                                val currentSettings = settings.copy(
+                                    apiUrl = apiUrl,
+                                    appIdHeader = appId,
+                                    customRssName = customRssName,
+                                    customRssUrl = customRssUrl
+                                )
+                                MultiSourceAggregator.checkSourcesHealth(currentSettings, includeDisabled = true)
+                                checkingHealth = false
+                            }
+                        },
+                        enabled = !checkingHealth,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("全量检测", fontSize = 12.5.sp)
+                    }
+                }
+
+                if (healthResults.isNotEmpty()) {
+                    SourceHealthResultPanel(results = healthResults)
                 }
             }
 
@@ -830,5 +896,113 @@ private fun SettingSwitchRow(
             Text(subtitle, fontSize = 12.sp, lineHeight = 17.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SourceHealthResultPanel(results: List<SourceHealthResult>) {
+    val okCount = results.count { it.status == SourceHealthStatus.OK }
+    val slowCount = results.count { it.status == SourceHealthStatus.SLOW }
+    val failCount = results.count { it.status == SourceHealthStatus.FAILED || it.status == SourceHealthStatus.TIMEOUT }
+    val checkedAt = results.firstOrNull()?.checkedAt.orEmpty()
+    val hasOverseasIssue = results.any {
+        it.region == "海外" && (it.status == SourceHealthStatus.FAILED || it.status == SourceHealthStatus.TIMEOUT)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "正常 $okCount · 偏慢 $slowCount · 异常 $failCount",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (checkedAt.isNotBlank()) {
+                    Text(
+                        text = "检测于 $checkedAt",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            results.forEach { item ->
+                val dotColor = when (item.status) {
+                    SourceHealthStatus.OK -> Color(0xFF16A34A)
+                    SourceHealthStatus.SLOW -> Color(0xFFD97706)
+                    SourceHealthStatus.TIMEOUT, SourceHealthStatus.FAILED -> Color(0xFFDC2626)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Text(
+                            text = item.name,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        val tag = if (item.enabled) item.region else "${item.region}·未启用"
+                        Text(
+                            text = tag,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "${item.latencyMs}ms",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = item.detail,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = dotColor
+                        )
+                    }
+                }
+            }
+
+            if (hasOverseasIssue) {
+                Text(
+                    text = "提示：海外信源受当前网络影响可能超时，日常拉取时会自动跳过，不拖慢国内快讯。",
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }

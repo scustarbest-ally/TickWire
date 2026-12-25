@@ -62,6 +62,7 @@
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.jin10telegraph.ACTION_REFRESH_WIDGET" />
+                <action android:name="com.jin10telegraph.ACTION_TOGGLE_WIDGET_MODE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
